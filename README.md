@@ -10,7 +10,8 @@ CEFR A2–B1 — grammar for non-native speakers.
 ```
 data/texbook/textbook.pdf   (gitignored)
  └─▶ 01_ocr.py        mistral-ocr-latest  → data/ocr/            (+ pdftotext cross-check)
-       └─▶ 02_structure.py  mistral-medium → data/structured/    (units tree, page classes, exercises)
+       └─▶ 02_structure.py  mistral-medium → data/structured/    (toc+sections, page classes,
+                                                                  exercises, retag/topics)
              └─▶ 03_load.py               → data/textbook.db    (SQLite, FTS5)
                    └─▶ mcp_server/  FastMCP (stdio | streamable-http + bearer)  → your chatbot
 ```
@@ -28,9 +29,10 @@ uv sync
 cp .env.example .env          # put your MISTRAL_API_KEY in .env
 
 uv run python pipeline/01_ocr.py                    # OCR the PDF (~$0.12)
-uv run python pipeline/02_structure.py toc          # -> units tree
+uv run python pipeline/02_structure.py toc          # -> units tree incl. sections
 uv run python pipeline/02_structure.py classify     # -> per-page metadata
 uv run python pipeline/02_structure.py extract      # -> exercises (pilot: --scheda 1)
+uv run python pipeline/02_structure.py retag        # -> precise topics + section assignment
 uv run python pipeline/03_load.py                   # -> data/textbook.db
 ```
 
@@ -40,21 +42,32 @@ Every step is **idempotent** (cached artifacts; `--force` to redo). Re-running
 ### Sanity check
 
 ```bash
-uv run python scripts/smoke_test.py   # exercises every tool, both transports
+uv run python scripts/smoke_test.py     # exercises every tool, both transports
+uv run python scripts/quality_report.py # audit of the extracted exercises
 ```
+
+The quality audit currently reports **0 severe / 0 warnings** (3 INFO:
+instruction-only exercises that intentionally reference a comic/table on
+another page).
 
 ## Database
 
-SQLite at `data/textbook.db` (WAL mode). Tables:
+SQLite at `data/textbook.db` (WAL mode). **Full reference: [`db/SCHEMA.md`](db/SCHEMA.md).**
 
 | table | content |
 |---|---|
-| `units` | TOC tree: topic areas → numbered schede, with book/PDF page ranges |
-| `pages` | all 118 pages: OCR markdown, plain text, header/footer, kind |
-| `exercises` | 150 exercises: label, instruction, markdown + structured items, type, topics, CEFR |
+| `units` | TOC levels 1–2: 9 topic areas → 12 schede, with book/PDF page ranges |
+| `sections` | TOC level 3: 93 printed index entries ("L'imperfetto", p.54) — the anchor for what a page/exercise is about |
+| `pages` | all 118 pages: OCR markdown, plain text, header/footer, kind, `section_id` |
+| `exercises` | 150 exercises: label, instruction, markdown + structured items, type, **precise topics** (oriented on the index, e.g. "passato prossimo"), CEFR, `section_id` |
 | `solutions` | submitted answers; grading fields (`is_correct`, `score`, `feedback`, `graded_by`) are written **by the chatbot**, never by this repo |
 | `exercise_progress` | view: attempts, last result, status per exercise |
+| `unit_progress` | view: per-scheda rollup + `is_complete` **checkmark** |
 | `pages_fts` / `exercises_fts` | FTS5 (trigram) full-text index |
+
+**Checkmarks:** an exercise is `completed` when its latest graded solution is
+correct; a scheda's `is_complete` flips when all its exercises are completed
+(see `get_progress`, and `is_complete` in `get_toc`).
 
 ## MCP server
 
@@ -66,10 +79,10 @@ uv run python mcp_server/server.py
 MCP_TRANSPORT=streamable-http MCP_API_KEY=<token> uv run python mcp_server/server.py
 ```
 
-Tools: `get_toc` · `get_page` · `list_exercises` (scheda/topic/type/status
-filters) · `get_exercise` (incl. solution history) · `search` (Italian FTS) ·
-`submit_solution` (record answer ± grading) · `get_progress` (per scheda +
-total)
+Tools: `get_toc` (3 levels incl. sections + checkmarks) · `get_page` ·
+`list_exercises` (scheda/topic/type/section/status filters) · `get_exercise`
+(incl. solution history) · `search` (Italian FTS) · `submit_solution` (record
+answer ± grading) · `get_progress` (per scheda + total, with `is_complete`)
 
 Local client config (stdio), e.g. `opencode.json` / Claude Desktop:
 
@@ -123,7 +136,12 @@ Vibe Work conversations.
 - **Exercise labels** mirror the printed numbers. The book's numbering has
   quirks (a few duplicates/unnumbered); the loader resolves them
   deterministically: duplicates become `3`, `3a`, `3b`, unnumbered ones
-  `x<page>-<n>`. See loader warnings.
+  `x<page>-<n>`. Missing numbers are recovered from the text layer where
+  possible; 2 labels were hand-corrected in the artifacts (see git history
+  of this section / loader warnings).
+- **Topics are controlled**: they derive from the printed index sections
+  (e.g. "scelta dell'ausiliare"), not free-form guesses. 4 exercises are
+  intentionally section-less (cross-scheda vocabulary reviews).
 - Printed book page = PDF page + 2 (verified against OCR footers on ~100
   pages). Vocabulary boards (*LA SCUOLA*, …) are attached to their scheda.
 - The book has **no answer key** — `solutions` only stores what agents/users

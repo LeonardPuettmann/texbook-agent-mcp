@@ -1,17 +1,20 @@
 """Step 2: structure the OCR output with mistral-medium.
 
 Subcommands:
-  toc        reconstruct the units tree from the INDICE pages
-             -> data/structured/units.json
+  toc        reconstruct the units tree (topics -> schede -> sections)
+             from the INDICE pages -> data/structured/units.json
   classify   classify every page (kind, book_page, scheda_number)
              -> data/structured/pages.json
   extract    extract exercises per page
              -> data/structured/exercises/page-NNN.json
+  retag      precise topics + section assignment per exercise
+             -> data/structured/topics.json
 
 Usage:
   python pipeline/02_structure.py toc [--force]
   python pipeline/02_structure.py classify [--force] [--batch 6]
   python pipeline/02_structure.py extract [--force] [--scheda N]
+  python pipeline/02_structure.py retag [--force] [--scheda N]
 """
 from __future__ import annotations
 
@@ -25,7 +28,8 @@ from common import (EXER_DIR, STRUCT_DIR, chat_json, ocr_page_count,
                     page_markdown, page_plain, read_ocr_raw)
 from models import PageBatch, PageExercises, Toc
 from prompts import (CLASSIFY_SYSTEM, CLASSIFY_USER, EXTRACT_SYSTEM,
-                     EXTRACT_USER, TOC_SYSTEM, TOC_USER)
+                     EXTRACT_USER, RETAG_SYSTEM, RETAG_USER, TOC_SYSTEM,
+                     TOC_USER)
 
 MAX_MD_CHARS = 3000  # per-page markdown cap for the classification pass
 
@@ -212,6 +216,35 @@ def load_pages() -> dict[int, dict]:
 # ---------------------------------------------------------------------------
 # extract
 # ---------------------------------------------------------------------------
+def _standalone_numbers(pdf_page: int, book_page: int | None) -> str:
+    """Standalone 1-2 digit numerals in the text layer (candidate printed
+    exercise numbers), excluding the book page number itself."""
+    import re
+    nums = re.findall(r"^\s*(\d{1,2})\s*$", page_plain(pdf_page),
+                      flags=re.MULTILINE)
+    out = [n for n in nums if book_page is None or n != str(book_page)]
+    return ", ".join(out) if out else "(none)"
+
+
+def _recover_labels(parsed: PageExercises, pdf_page: int,
+                    book_page: int | None) -> PageExercises:
+    """Deterministic label recovery: if a page has exactly ONE unlabeled
+    exercise and exactly ONE candidate numeral is not already used as a
+    label on this page, that numeral is its printed number."""
+    import re
+    nums = re.findall(r"^\s*(\d{1,2})\s*$", page_plain(pdf_page),
+                      flags=re.MULTILINE)
+    cands = {n for n in nums if book_page is None or n != str(book_page)}
+    used = {e.label for e in parsed.exercises if e.label}
+    remaining = sorted(cands - used, key=int)
+    unlabeled = [e for e in parsed.exercises if not e.label]
+    if len(unlabeled) == 1 and len(remaining) == 1:
+        unlabeled[0].label = remaining[0]
+        print(f"[extract] page {pdf_page}: recovered label "
+              f"'{remaining[0]}' from text layer")
+    return parsed
+
+
 def run_extract(force: bool = False, scheda: int | None = None) -> None:
     EXER_DIR.mkdir(parents=True, exist_ok=True)
     pages = load_pages()
@@ -244,6 +277,8 @@ def run_extract(force: bool = False, scheda: int | None = None) -> None:
                 scheda_title=stitle,
                 markdown=page_markdown(pdf_page),
                 plain_text=page_plain(pdf_page),
+                standalone_numbers=_standalone_numbers(
+                    pdf_page, info.get("book_page")),
             ),
             max_tokens=4000,
         )
@@ -251,6 +286,7 @@ def run_extract(force: bool = False, scheda: int | None = None) -> None:
             parsed = PageExercises.model_validate(raw)
         except ValidationError as e:
             raise SystemExit(f"[extract] validation failed on page {pdf_page}: {e}\nraw: {raw}")
+        parsed = _recover_labels(parsed, pdf_page, info.get("book_page"))
         payload = {
             "pdf_page": pdf_page,
             "scheda_number": snum,
@@ -264,10 +300,85 @@ def run_extract(force: bool = False, scheda: int | None = None) -> None:
     print(f"[extract] total {n_ex} exercises extracted this run")
 
 
+# ---------------------------------------------------------------------------
+# retag: precise topics + section assignment per exercise
+# ---------------------------------------------------------------------------
+def run_retag(force: bool = False, scheda: int | None = None) -> None:
+    out = STRUCT_DIR / "topics.json"
+    existing: dict[tuple[int, int], dict] = {}
+    if out.exists() and not force:
+        existing = {(a["pdf_page"], a["pos"]): a
+                    for a in json.loads(out.read_text())["assignments"]}
+
+    units = load_units()
+    schede = {s["number"]: s for s in flat_schede(units)}
+
+    # group extracted exercises per scheda; each exercise is identified by
+    # (pdf_page, pos) = position within its page (collision-free, unlike
+    # labels which can repeat or be empty)
+    per_scheda: dict[int, list[dict]] = {}
+    import glob
+    for path in sorted(glob.glob(str(EXER_DIR / "page-*.json"))):
+        data = json.loads(open(path).read())
+        snum = data.get("scheda_number")
+        for pos, e in enumerate(data["exercises"]):
+            per_scheda.setdefault(snum, []).append(
+                {"pdf_page": data["pdf_page"], "pos": pos,
+                 "label": e.get("label", ""),
+                 "instruction": e.get("instruction", ""),
+                 "content_md": e.get("content_md", "")[:200]})
+
+    for snum in sorted(per_scheda, key=lambda x: (x is None, x)):
+        if snum is None or (scheda is not None and snum != scheda):
+            continue
+        exs = per_scheda[snum]
+        if all((a["pdf_page"], a["pos"]) in existing for a in exs):
+            continue
+        s = schede.get(snum, {})
+        section_list = "\n".join(
+            f"- {sec['title']} (book p.{sec['book_page']}, {sec['kind']})"
+            for sec in s.get("sections", []))
+        exercise_list = "\n".join(
+            f"--- id={a['pdf_page']}.{a['pos']} label=\"{a['label']}\"\n"
+            f"{a['instruction']}\n{a['content_md']}"
+            for a in exs)
+        raw = chat_json(
+            RETAG_SYSTEM,
+            RETAG_USER.format(scheda_number=snum,
+                              scheda_title=s.get("title", "?"),
+                              topic_title=s.get("topic", "?"),
+                              section_list=section_list,
+                              exercise_list=exercise_list),
+            max_tokens=4000)
+        n_new = 0
+        for a in raw.get("assignments", []):
+            aid = str(a.get("id", ""))
+            if "." not in aid:
+                continue
+            pdf_page, pos = int(aid.split(".")[0]), int(aid.split(".")[1])
+            label = next((x["label"] for x in exs
+                          if x["pdf_page"] == pdf_page and x["pos"] == pos), "")
+            existing[(pdf_page, pos)] = {
+                "pdf_page": pdf_page, "pos": pos, "label": label,
+                "scheda_number": snum,
+                "section": a.get("section"),
+                "topics": a.get("topics", [])}
+            n_new += 1
+        print(f"[retag] scheda {snum}: {n_new} assignments "
+              f"({len(exs)} exercises)")
+
+    assignments = sorted(existing.values(),
+                         key=lambda a: (a.get("scheda_number") or 0,
+                                        a["pdf_page"], a["pos"]))
+    out.write_text(json.dumps({"assignments": assignments},
+                              ensure_ascii=False, indent=1))
+    print(f"[retag] {len(assignments)} assignments -> {out}")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["toc", "classify", "extract"])
+    ap.add_argument("cmd", choices=["toc", "classify", "extract", "retag"])
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--batch", type=int, default=6)
     ap.add_argument("--scheda", type=int, default=None)
@@ -279,5 +390,7 @@ if __name__ == "__main__":
         run_classify(force=args.force, batch=args.batch)
     elif args.cmd == "extract":
         run_extract(force=args.force, scheda=args.scheda)
+    elif args.cmd == "retag":
+        run_retag(force=args.force, scheda=args.scheda)
     else:  # pragma: no cover
         sys.exit(1)

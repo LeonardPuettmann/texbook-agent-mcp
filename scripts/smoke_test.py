@@ -45,6 +45,11 @@ async def test_stdio() -> None:
         check("get_toc", isinstance(toc, list) and len(toc) >= 9
               and toc[0]["schede"], f"{len(toc)} topics")
         first_scheda = toc[0]["schede"][0]
+        check("get_toc sections+checkmark",
+              len(first_scheda["sections"]) > 0
+              and "book_page" in first_scheda["sections"][0]
+              and first_scheda["is_complete"] is False,
+              f"{len(first_scheda['sections'])} sections in scheda 1")
 
         page = data_of(await client.call_tool("get_page", {"pdf_page": 115}))
         check("get_page", page["book_page"] == 117 and "preposiz" in
@@ -57,6 +62,11 @@ async def test_stdio() -> None:
         exs2 = data_of(await client.call_tool(
             "list_exercises", {"topic": "preposizioni", "type": "fill_blank"}))
         check("list_exercises(filters)", len(exs2) > 0, f"{len(exs2)} matches")
+        exs3 = data_of(await client.call_tool(
+            "list_exercises", {"section": "imperfetto"}))
+        check("list_exercises(section)",
+              len(exs3) > 0 and all("mperfetto" in (e["section"] or "")
+                                    for e in exs3), f"{len(exs3)} matches")
 
         ex = data_of(await client.call_tool("get_exercise",
                                             {"exercise_id": exs[0]["id"]}))
@@ -89,7 +99,8 @@ async def test_stdio() -> None:
         prog1 = data_of(await client.call_tool(
             "get_progress", {"scheda": first_scheda["number"]}))
         check("get_progress(after submit)",
-              prog1["total"]["completed"] == 1)
+              prog1["total"]["completed"] == 1
+              and "schede_complete" in prog1["total"])
 
         # cleanup: remove the test solution directly from the db
         con = sqlite3.connect(DB)

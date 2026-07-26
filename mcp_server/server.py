@@ -30,11 +30,13 @@ mcp = FastMCP(
     "textbook",
     instructions=(
         "Database of the Italian textbook 'Italiano facile' (CEFR A2-B1). "
-        "Structure: topic areas contain numbered 'schede' (worksheets); each "
-        "scheda has pages and numbered exercises. Use get_toc to orient "
-        "yourself, list_exercises/get_exercise to work on exercises, "
-        "submit_solution to record a student's answer (optionally with your "
-        "grading), and get_progress to see what has been done."),
+        "Structure (3 levels): topic areas -> numbered 'schede' (worksheets) "
+        "-> sections (the precise grammar points from the printed index, "
+        "e.g. 'L'imperfetto'). Use get_toc to orient yourself, "
+        "list_exercises/get_exercise to work on exercises (filter by "
+        "scheda, topic, type, section, or progress status), submit_solution "
+        "to record a student's answer (optionally with your grading), and "
+        "get_progress to see checkmarks per exercise and scheda."),
 )
 
 
@@ -64,24 +66,33 @@ def _exercise_brief(r: sqlite3.Row) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 @mcp.tool
 def get_toc() -> list[dict[str, Any]]:
-    """Table of contents: topic areas with their schede (number, title,
-    book/PDF page ranges) plus exercise counts and progress per scheda."""
+    """Table of contents (3 levels): topic areas -> schede (with page ranges,
+    exercise counts, completion checkmark) -> sections (the printed index
+    entries inside each scheda, with book page and kind grammar/vocabulary)."""
     con = db()
     out = []
     topics = con.execute(
         "SELECT * FROM units WHERE kind='topic' ORDER BY sort_order").fetchall()
     for t in topics:
-        children = rows(con.execute(
-            """SELECT u.id, u.number, u.title,
-                      u.book_page_start, u.book_page_end,
-                      u.pdf_page_start, u.pdf_page_end,
-                      (SELECT COUNT(*) FROM exercises e WHERE e.unit_id = u.id)
-                        AS exercise_count,
-                      (SELECT COUNT(*) FROM exercise_progress p
-                        WHERE p.unit_id = u.id AND p.status = 'completed')
-                        AS completed_count
-               FROM units u WHERE u.parent_id = ? ORDER BY u.number""",
-            (t["id"],)))
+        children = []
+        for u in con.execute(
+                "SELECT * FROM units WHERE parent_id = ? ORDER BY number",
+                (t["id"],)).fetchall():
+            prog = con.execute(
+                "SELECT * FROM unit_progress WHERE unit_id=?", (u["id"],)
+            ).fetchone()
+            sections = rows(con.execute(
+                """SELECT title, kind, book_page FROM sections
+                   WHERE unit_id = ? ORDER BY sort_order""", (u["id"],)))
+            children.append({
+                "id": u["id"], "number": u["number"], "title": u["title"],
+                "book_pages": [u["book_page_start"], u["book_page_end"]],
+                "pdf_pages": [u["pdf_page_start"], u["pdf_page_end"]],
+                "exercise_count": prog["exercises"] if prog else 0,
+                "completed_count": prog["completed"] if prog else 0,
+                "is_complete": bool(prog["is_complete"]) if prog else False,
+                "sections": sections,
+            })
         out.append({
             "topic": t["title"],
             "book_pages": [t["book_page_start"], t["book_page_end"]],
@@ -110,8 +121,19 @@ def get_page(pdf_page: int | None = None,
         raise ValueError("page not found")
     d = dict(r)
     d["unit"] = _unit_label(d.pop("unit_id"))
+    d["section"] = _section_title(d.pop("section_id"))
     d.pop("meta", None)
     return d
+
+
+def _section_title(section_id: int | None) -> str | None:
+    if section_id is None:
+        return None
+    con = db()
+    r = con.execute("SELECT title FROM sections WHERE id=?",
+                    (section_id,)).fetchone()
+    con.close()
+    return r["title"] if r else None
 
 
 def _unit_label(unit_id: int | None) -> str | None:
@@ -132,16 +154,20 @@ def list_exercises(
     scheda: int | None = None,
     topic: str | None = None,
     type: str | None = None,
+    section: str | None = None,
     status: Literal["not_started", "in_progress", "completed"] | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
     """List exercises (brief). Filters: scheda number, topic substring
-    (e.g. 'preposizioni'), exercise type, progress status."""
+    (e.g. 'passato prossimo'), exercise type, section title substring
+    (e.g. 'imperfetto'), progress status."""
     con = db()
     q = """SELECT e.id, e.unit_id, u.number AS scheda, e.label, e.type,
-                  e.cefr, e.topics, e.instruction, p.status, p.attempts
+                  e.cefr, e.topics, e.instruction,
+                  sec.title AS section, p.status, p.attempts
            FROM exercises e
            JOIN units u ON u.id = e.unit_id
+           LEFT JOIN sections sec ON sec.id = e.section_id
            LEFT JOIN exercise_progress p ON p.exercise_id = e.id
            WHERE 1=1"""
     args: list[Any] = []
@@ -155,6 +181,9 @@ def list_exercises(
     if type:
         q += " AND e.type = ?"
         args.append(type)
+    if section:
+        q += " AND sec.title LIKE ?"
+        args.append(f"%{section}%")
     if status:
         q += " AND p.status = ?"
         args.append(status)
@@ -179,6 +208,7 @@ def get_exercise(exercise_id: int) -> dict[str, Any]:
     d["topics"] = json.loads(d["topics"] or "[]")
     d["content"] = json.loads(d["content"] or "{}")
     d["unit"] = _unit_label(d["unit_id"])
+    d["section"] = _section_title(d.pop("section_id"))
     page = con.execute(
         "SELECT pdf_page, book_page FROM pages WHERE id=?",
         (d["page_id"],)).fetchone()
@@ -294,32 +324,30 @@ def submit_solution(
 
 @mcp.tool
 def get_progress(scheda: int | None = None) -> dict[str, Any]:
-    """Progress rollup: per scheda (or the whole book when scheda is given)
-    counts of exercises by status, attempts, and recent activity."""
+    """Progress rollup per scheda (or the whole book): exercise counts by
+    status, attempts, last activity, and the completion checkmark
+    (is_complete = every exercise of the scheda is completed)."""
     con = db()
-    q = """SELECT u.number AS scheda, u.title,
-                  COUNT(*) AS exercises,
-                  SUM(CASE WHEN p.status = 'completed' THEN 1 ELSE 0 END)
-                    AS completed,
-                  SUM(CASE WHEN p.status = 'in_progress' THEN 1 ELSE 0 END)
-                    AS in_progress,
-                  SUM(CASE WHEN p.status = 'not_started' THEN 1 ELSE 0 END)
-                    AS not_started,
-                  SUM(p.attempts) AS attempts,
-                  MAX(p.last_attempt_at) AS last_activity
-           FROM exercise_progress p JOIN units u ON u.id = p.unit_id"""
+    q = """SELECT number AS scheda, title, exercises, completed,
+                  in_progress, not_started, attempts, last_activity,
+                  is_complete
+           FROM unit_progress"""
     args: list[Any] = []
     if scheda is not None:
-        q += " WHERE u.number = ?"
+        q += " WHERE number = ?"
         args.append(scheda)
-    q += " GROUP BY u.id ORDER BY u.number"
+    q += " ORDER BY number"
     per_scheda = rows(con.execute(q, args))
+    for r in per_scheda:
+        r["is_complete"] = bool(r["is_complete"])
     total = {
         "exercises": sum(r["exercises"] for r in per_scheda),
         "completed": sum(r["completed"] for r in per_scheda),
         "in_progress": sum(r["in_progress"] for r in per_scheda),
         "not_started": sum(r["not_started"] for r in per_scheda),
         "attempts": sum(r["attempts"] or 0 for r in per_scheda),
+        "schede_complete": sum(1 for r in per_scheda if r["is_complete"]),
+        "schede_total": len(per_scheda),
     }
     con.close()
     return {"total": total, "per_scheda": per_scheda}

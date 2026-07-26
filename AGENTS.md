@@ -11,15 +11,18 @@ and serves data**. Never add LLM calls to the MCP server or the loader.
 
 - `pipeline/` — data pipeline (run with `uv run python pipeline/XX.py`)
   - `01_ocr.py` — Mistral OCR → `data/ocr/`; pdftotext dump → `data/pdftotext/`
-  - `02_structure.py` — mistral-medium passes: `toc` / `classify` / `extract`
-    (subcommands, `--force` to redo, `extract --scheda N` for a pilot)
+  - `02_structure.py` — mistral-medium passes: `toc` (units + sections) /
+    `classify` / `extract` / `retag` (precise topics + section assignment)
+    (subcommands, `--force` to redo, `extract|retag --scheda N` for a pilot)
   - `03_load.py` — artifacts → SQLite (`--prune` removes orphaned exercises
     that have no solutions)
   - `common.py` — paths/env/Mistral client/`chat_json`; `models.py` — pydantic;
     `prompts.py` — all LLM prompts
 - `mcp_server/server.py` — FastMCP server (all MCP tools live here)
-- `db/migrations/0001_init.sql` — the whole schema (applied by the loader)
+- `db/migrations/*.sql` — the schema (applied by the loader, tracked in
+  `_schema_migrations`); `db/SCHEMA.md` — the human-readable reference
 - `scripts/smoke_test.py` — end-to-end test of every tool, both transports
+- `scripts/quality_report.py` — read-only audit of the extracted exercises
 - `deploy/` — the Hetzner package (compose: `app` + `caddy`)
 - `data/` — gitignored: `texbook/textbook.pdf` (the source PDF), pipeline
   artifacts, `textbook.db`
@@ -29,9 +32,10 @@ and serves data**. Never add LLM calls to the MCP server or the loader.
 ```bash
 uv sync
 uv run python pipeline/01_ocr.py
-uv run python pipeline/02_structure.py toc|classify|extract [--force]
+uv run python pipeline/02_structure.py toc|classify|extract|retag [--force]
 uv run python pipeline/03_load.py
 uv run python scripts/smoke_test.py        # always run after server changes
+uv run python scripts/quality_report.py    # audit extracted exercises
 uv run python mcp_server/server.py         # stdio MCP server
 ```
 
@@ -43,8 +47,11 @@ uv run python mcp_server/server.py         # stdio MCP server
   Keep it that way.
 - Artifact JSON in `data/structured/` is the human-editable source of truth;
   fix data there and re-run the loader — don't patch the db by hand.
+  (Retag matches exercises by `(pdf_page, pos)` = position on the page.)
 - Exercise label policy: printed number; duplicates get `3`, `3a`, `3b`;
   unnumbered get `x<pdf_page>-<n>` (deterministic, see `03_load.py`).
+  `extract` auto-recovers a missing label when a page has exactly one
+  unlabeled exercise and one unused standalone numeral in the text layer.
 - `book_page = pdf_page + 2` for this book (footer-verified).
 - The db only records solutions; grading fields (`is_correct`, `score`,
   `feedback`, `graded_by`) are written by the external chatbot via

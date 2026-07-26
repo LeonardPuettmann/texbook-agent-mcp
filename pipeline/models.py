@@ -6,12 +6,19 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
+class Section(BaseModel):
+    title: str                        # e.g. "Come passare dal maschile al femminile?"
+    book_page: int | None = None
+    kind: str = "grammar"             # grammar | vocabulary (📖 entries)
+
+
 class UnitNode(BaseModel):
     kind: Literal["topic", "scheda"]
     number: int | None = None          # scheda number, None for topics
     title: str
     book_page_start: int | None = None
     book_page_end: int | None = None
+    sections: list[Section] = Field(default_factory=list)  # schede only
     children: list["UnitNode"] = Field(default_factory=list)
 
 
