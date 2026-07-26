@@ -1,0 +1,36 @@
+# The "one package" for the Hetzner VM.
+# Prereqs: DNS A record for $DOMAIN -> VM IP; deploy/.env filled; the
+# textbook.db file placed next to this compose file (see README).
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env          # provides MCP_API_KEY
+    environment:
+      MCP_TRANSPORT: streamable-http
+      DB_PATH: /data/textbook.db
+      PORT: "8000"
+    volumes:
+      - ./textbook.db:/data/textbook.db   # bind-mounted, survives rebuilds
+    expose:
+      - "8000"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    env_file: .env          # provides DOMAIN
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,14 @@
+[project]
+name = "textbook-agent-mcp"
+version = "0.1.0"
+description = "OCR pipeline + SQLite + MCP server for working with an Italian textbook"
+requires-python = ">=3.11"
+dependencies = [
+    "mistralai>=1.9",
+    "pydantic>=2.7",
+    "fastmcp>=2.10",
+    "python-dotenv>=1.0",
+]
+
+[tool.uv]
+package = false
